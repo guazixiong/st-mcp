@@ -136,6 +136,35 @@ def format_error_response(error: str) -> ResponseType:
     return format_text_response(f"Error: {error}")
 
 
+def lower_rows(rows: Any) -> List[dict]:
+    """把驱动返回的行统一转成小写键的字典。
+
+    STPython/神通返回的列名是全大写（OWNER/OBJECT_TYPE），工具里统一按
+    小写键取，缺了这层转换会得到「假成功」的空/UNKNOWN 结果。
+    """
+    out = []
+    for row in rows or []:
+        if isinstance(row, dict):
+            out.append({str(k).lower(): v for k, v in row.items()})
+        else:
+            out.append(row)
+    return out
+
+
+def field_of(row: Any, key: str) -> Any:
+    """大小写不敏感取行字段；兼容 dict 与带 .cells 的行对象两种返回结构。"""
+    if isinstance(row, dict):
+        if key in row:
+            return row[key]
+        return row.get(key.upper())
+    cells = getattr(row, "cells", None)
+    if isinstance(cells, dict):
+        if key in cells:
+            return cells[key]
+        return cells.get(key.upper())
+    return None
+
+
 @mcp.tool(
     name="list_schemas",
     description="Lists all non-system schemas in the database.",
@@ -146,28 +175,28 @@ async def list_schemas() -> ResponseType:
         # 获取SQL驱动
         sql_driver = await get_sql_driver()
         
-        # 查询所有非系统用户的模式 - 使用神通数据库正确的系统表和列名
-        query = """
-        SELECT DISTINCT owner 
-        FROM all_tables 
-        WHERE owner NOT IN ('SYS', 'SYSTEM', 'DBSYS', 'OUTLN', 'SYSDBA', 'TRADE', 'PUBLIC')
-        UNION
-        SELECT DISTINCT owner 
-        FROM all_objects 
-        WHERE owner NOT IN ('SYS', 'SYSTEM', 'DBSYS', 'OUTLN', 'SYSDBA', 'TRADE', 'PUBLIC')
-        ORDER BY 1
-        """
-        
-        result = await sql_driver.execute_query(query)
-        
-        # 格式化结果
-        schemas = []
-        for row in result:
-            if 'owner' in row and row['owner']:
-                schemas.append(row['owner'])
-        
+        # all_tables / all_objects 分开查再合并：某个库缺 ALL_OBJECTS 视图时
+        # 另一个查询仍然有效（原 UNION 写法会整条失败）。
+        # 系统 schema 在 Python 侧按大小写不敏感过滤。
+        system_owners = {'SYS', 'SYSTEM', 'DBSYS', 'OUTLN', 'SYSDBA', 'TRADE', 'PUBLIC'}
+        schemas_set = set()
+        errors = []
+        for view in ('all_tables', 'all_objects'):
+            try:
+                rows = lower_rows(await sql_driver.execute_query(
+                    f"SELECT DISTINCT owner FROM {view}"
+                ))
+                for row in rows:
+                    owner = row.get('owner')
+                    if owner and str(owner).upper() not in system_owners:
+                        schemas_set.add(str(owner))
+            except Exception as exc:
+                errors.append(str(exc))
+        if not schemas_set and len(errors) == 2:
+            raise RuntimeError(errors[0])
+
         # 去重并排序
-        schemas = sorted(list(set(schemas)))
+        schemas = sorted(schemas_set)
         
         formatted_result = "\n".join([f"- {schema}" for schema in schemas])
         
@@ -197,13 +226,21 @@ async def list_schemas() -> ResponseType:
     description="Lists all tables, views, and other objects in a specific schema.",
 )
 async def list_objects(
-    schema: str = Field(description="The schema name to list objects from.", json_schema_extra={"required": True})
+    schema: str = Field(default="", description="要列出对象的模式名（schema name）。也接受 schema_name 作为别名。"),
+    schema_name: str = Field(default="", description="schema 的别名（部分 MCP 客户端按此名传参）。"),
 ) -> ResponseType:
     """List all objects in a specific schema."""
+    # 参数名兼容：JSON schema 里的规范名是 schema，但不少宿主/MCP 客户端按
+    # schema_name 传（与 get_object_details 保持一致）。两边都认，缺了才报错。
+    target = (schema or schema_name or "").strip()
+    if not target:
+        return format_error_response(
+            "缺少参数：请传 schema（或 schema_name）指定要列出对象的模式名"
+        )
     try:
         # 获取SQL驱动
         sql_driver = await get_sql_driver()
-        
+
         # 查询指定模式下的所有对象 - 使用参数化查询
         query = """
         SELECT 
@@ -213,14 +250,41 @@ async def list_objects(
         WHERE owner = :owner 
         ORDER BY object_type, object_name
         """
-        
-        result = await sql_driver.execute_query(query, params={"owner": schema})
-        
+        try:
+            result = lower_rows(await sql_driver.execute_query(query, params={"owner": target}))
+        except Exception:
+            # 缺 ALL_OBJECTS 的库降级为「表 + 视图 + 其它」清单。
+            # 关键：每个视图单独查、单独容错——客户现场缺 ALL_VIEWS，用 UNION 写成
+            # 一条 SQL 会整条失败，逐视图探测才能拿到还存在的那些。
+            sources = (
+                ("all_tables", "table_name", "TABLE"),
+                ("all_views", "view_name", "VIEW"),
+                ("all_sequences", "sequence_name", "SEQUENCE"),
+                ("all_procedures", "object_name", "PROCEDURE"),
+            )
+            result = []
+            errors = []
+            for view, name_col, label in sources:
+                try:
+                    rows = lower_rows(await sql_driver.execute_query(
+                        f"SELECT {name_col} AS object_name FROM {view} WHERE owner = :owner",
+                        params={"owner": target},
+                    ))
+                except Exception as exc:
+                    errors.append(f"{view}: {str(exc)[:120]}")
+                    continue
+                for row in rows:
+                    name = row.get('object_name')
+                    if name:
+                        result.append({"object_name": name, "object_type": label})
+            if not result and errors:
+                raise RuntimeError("；".join(errors))
+
         # 按类型分组对象
         objects_by_type = {}
         for row in result:
-            obj_type = row.get('object_type', 'UNKNOWN')
-            obj_name = row.get('object_name', 'UNKNOWN')
+            obj_type = row.get('object_type') or 'UNKNOWN'
+            obj_name = row.get('object_name') or 'UNKNOWN'
             
             if obj_type not in objects_by_type:
                 objects_by_type[obj_type] = []
@@ -237,12 +301,12 @@ async def list_objects(
                 formatted_parts.append(f"- {obj_name}")
         
         if formatted_parts:
-            return format_text_response(f"模式 '{schema}' 中的对象 ({total_objects} 个):\n{''.join(formatted_parts)}")
+            return format_text_response(f"模式 '{target}' 中的对象 ({total_objects} 个):\n{''.join(formatted_parts)}")
         else:
-            return format_text_response(f"模式 '{schema}' 中没有找到对象")
+            return format_text_response(f"模式 '{target}' 中没有找到对象")
             
     except Exception as e:
-        logger.error(f"Error listing objects in schema {schema}: {obfuscate_password(str(e))}")
+        logger.error(f"Error listing objects in schema {target}: {obfuscate_password(str(e))}")
         return format_error_response(f"查询对象失败: {str(e)}")
 
 
@@ -258,24 +322,33 @@ async def get_object_details(
 
         if object_type in ("table", "view"):
             # Get columns
-            col_query = "all_tab_columns" if object_type == "table" else "all_tab_columns"
-            col_rows = await SafeSqlDriver.execute_param_query(
-                sql_driver,
-                """
+            # 排序列按可用性降级：COLUMN_ID 在部分神通版本/视图里不存在（客户
+            # 现场实测缺列），ORDINAL_POSITION 在神通上也没有，最后退回不排序。
+            col_rows = None
+            last_err = None
+            for order_clause in ("ORDER BY column_id", "ORDER BY ordinal_position", ""):
+                sql = """
                 SELECT column_name, data_type, nullable, data_default
                 FROM all_tab_columns
                 WHERE owner = {} AND table_name = {}
-                ORDER BY column_id
-                """,
-                [schema_name, object_name],
-            )
+                """ + ("\n                " + order_clause if order_clause else "")
+                try:
+                    col_rows = await SafeSqlDriver.execute_param_query(
+                        sql_driver, sql, [schema_name, object_name]
+                    )
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    continue
+            if col_rows is None:
+                raise RuntimeError(f"读取列信息失败: {last_err}")
             columns = (
                 [
                     {
-                        "column": r.cells["column_name"],
-                        "data_type": r.cells["data_type"],
-                        "is_nullable": "YES" if r.cells["nullable"] == 'Y' else "NO",
-                        "default": r.cells["data_default"],
+                        "column": field_of(r, "column_name"),
+                        "data_type": field_of(r, "data_type"),
+                        "is_nullable": "YES" if field_of(r, "nullable") == 'Y' else "NO",
+                        "default": field_of(r, "data_default"),
                     }
                     for r in col_rows
                 ]
@@ -300,9 +373,9 @@ async def get_object_details(
             constraints = {}
             if con_rows:
                 for row in con_rows:
-                    cname = row.cells["constraint_name"]
-                    ctype = row.cells["constraint_type"]
-                    col = row.cells["column_name"]
+                    cname = field_of(row, "constraint_name")
+                    ctype = field_of(row, "constraint_type")
+                    col = field_of(row, "column_name")
 
                     if cname not in constraints:
                         constraints[cname] = {"type": ctype, "columns": []}
@@ -331,12 +404,12 @@ async def get_object_details(
             if rows and rows[0]:
                 row = rows[0]
                 result = {
-                    "schema": row.cells["sequence_owner"],
-                    "name": row.cells["sequence_name"],
-                    "min_value": row.cells["min_value"],
-                    "max_value": row.cells["max_value"],
-                    "increment_by": row.cells["increment_by"],
-                    "last_number": row.cells["last_number"],
+                    "schema": field_of(row, "sequence_owner"),
+                    "name": field_of(row, "sequence_name"),
+                    "min_value": field_of(row, "min_value"),
+                    "max_value": field_of(row, "max_value"),
+                    "increment_by": field_of(row, "increment_by"),
+                    "last_number": field_of(row, "last_number"),
                 }
             else:
                 result = {}
@@ -366,7 +439,7 @@ async def get_object_details(
             )
 
             params = [
-                {"name": r.cells["argument_name"], "direction": r.cells["in_out"], "type": r.cells["data_type"]}
+                {"name": field_of(r, "argument_name"), "direction": field_of(r, "in_out"), "type": field_of(r, "data_type")}
                 for r in param_rows
             ] if param_rows else []
 
@@ -375,10 +448,10 @@ async def get_object_details(
                 result = {
                     "schema": schema_name,
                     "name": object_name,
-                    "type": row.cells["object_type"],
-                    "created": row.cells["created"],
-                    "last_modified": row.cells["last_ddl_time"],
-                    "status": row.cells["status"],
+                    "type": field_of(row, "object_type"),
+                    "created": field_of(row, "created"),
+                    "last_modified": field_of(row, "last_ddl_time"),
+                    "status": field_of(row, "status"),
                     "parameters": params
                 }
             else:

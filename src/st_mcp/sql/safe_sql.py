@@ -23,8 +23,12 @@ class SafeSqlDriver:
         self.sql_driver = sql_driver
         self.timeout = timeout
 
-    async def execute_query(self, query: str) -> List[Dict[str, Any]]:
-        """Execute a query after checking if it's safe."""
+    async def execute_query(self, query: str, params: Any = None) -> List[Dict[str, Any]]:
+        """Execute a query after checking if it's safe.
+
+        params 原样透传给底层驱动（SQL 里的 :name 命名参数）。只读模式下
+        list_objects 等工具用命名参数，缺了这个形参会在 SQL 发出前就 TypeError。
+        """
         # Check if query is potentially dangerous
         if self._is_dangerous_query(query):
             raise ValueError("This query is not allowed in restricted mode (contains potentially dangerous operations)")
@@ -32,7 +36,7 @@ class SafeSqlDriver:
         # Execute with timeout to prevent long-running queries
         try:
             return await asyncio.wait_for(
-                self.sql_driver.execute_query(query),
+                self.sql_driver.execute_query(query, params),
                 timeout=self.timeout
             )
         except asyncio.TimeoutError:
@@ -51,12 +55,17 @@ class SafeSqlDriver:
         query_template: str,
         params: List[Any]
     ) -> List[Dict[str, Any]]:
-        """Execute a parameterized query safely."""
-        # For ShenTong, use :1, :2, :3 style parameters
+        """Execute a parameterized query safely.
+
+        {} 占位符转成 :p1/:p2 命名参数并通过 params= 传给驱动；STPython 的
+        paramstyle 是 named，命名参数 + dict 才是它能绑定的形态。
+        """
         query = query_template
+        bound: Dict[str, Any] = {}
         for i, param in enumerate(params, 1):
-            # Replace {} placeholders with :i style parameters
-            query = query.replace('{}', f':{i}', 1)
-        
+            name = "p%d" % i
+            query = query.replace('{}', ':' + name, 1)
+            bound[name] = param
+
         # Execute the parameterized query
-        return await sql_driver.execute_query(query)
+        return await sql_driver.execute_query(query, params=bound)
