@@ -215,13 +215,19 @@ def tenant_from_request(request: Any) -> Optional[Tenant]:
 
 def _same_spec(pool: DbConnPool, tenant: Tenant) -> bool:
     spec = pool.spec
+    if not spec:
+        return False
+    # 两边都用 tenant.spec() 归一化后的地址比较：tenant.host 可能是 127.0.0.1，
+    # 而建连时 _connect_host 已把它改写成 ST_HOST_GATEWAY。用原始 host 比较会
+    # 永远不等 True，于是每次请求都关掉旧池重建连接（默认租户就一直是"新建连接
+    # 所以总能连上"，把别的租户的连接池失效问题掩盖了）。
+    target = tenant.spec()
     return bool(
-        spec
-        and spec.host == tenant.host
-        and int(spec.port) == tenant.port
-        and spec.user == tenant.user
-        and spec.password == tenant.password
-        and spec.database == tenant.database
+        spec.host == target.host
+        and int(spec.port) == int(target.port)
+        and spec.user == target.user
+        and spec.password == target.password
+        and spec.database == target.database
     )
 
 

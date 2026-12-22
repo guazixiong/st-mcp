@@ -148,13 +148,53 @@ class DbConnPool:
             raise Exception(error_msg) from e
 
     async def get_connection(self):
-        """获取一个数据库连接"""
+        """获取一个数据库连接（先用轻量探活筛掉已失效的池连接）"""
         if not self._is_valid:
             await self.pool_connect()
 
-        if self.connection_pool:
-            return self.connection_pool.pop()
+        loop = asyncio.get_event_loop()
+        while self.connection_pool:
+            conn = self.connection_pool.pop()
+            if await loop.run_in_executor(None, self._probe, conn):
+                return conn
+            # 库重启 / 空闲超时 / 网络 keepalive 断开都会留下死连接：
+            # 丢掉它，继续取下一个或新建，而不是把死连接交给业务 SQL。
+            logger.warning("Discarding stale pooled database connection")
+            try:
+                await loop.run_in_executor(None, conn.close)
+            except Exception:
+                pass
         return await self._create_connection()
+
+    @staticmethod
+    def _probe(conn) -> bool:
+        """轻量探活：能跑通 SELECT 1 FROM dual 才算活连接。"""
+        try:
+            ping = getattr(conn, "ping", None)
+            if callable(ping):
+                ping()
+                return True
+        except Exception:
+            return False
+        try:
+            cursor = conn.cursor()
+            try:
+                cursor.execute("SELECT 1 FROM dual")
+                cursor.fetchone()
+            finally:
+                cursor.close()
+            return True
+        except Exception:
+            return False
+
+    async def discard_connection(self, conn):
+        """关闭一个失效连接，不再放回连接池。"""
+        if conn is None:
+            return
+        try:
+            await asyncio.get_event_loop().run_in_executor(None, conn.close)
+        except Exception:
+            pass
 
     async def release_connection(self, conn):
         """释放数据库连接回池"""
@@ -246,12 +286,17 @@ class SqlDriver:
         """释放数据库连接回连接池"""
         await self.conn.release_connection(conn)
 
+    async def discard_connection(self, conn):
+        """连接已不可用时直接关闭，不再归还连接池"""
+        await self.conn.discard_connection(conn)
+
     async def execute_query(self, query, params=None):
         """执行SQL查询并返回结果，参考test_osr.py中的实现方式"""
         if connect is None:
             raise ImportError("ShenTong database driver not found. Cannot execute query.")
         
         conn = None
+        ok = False
         try:
             conn = await self.get_connection()
             
@@ -259,6 +304,7 @@ class SqlDriver:
             result = await asyncio.to_thread(
                 self._execute_query_sync, conn, query, params
             )
+            ok = True
             return result
             
         except Exception as e:
@@ -266,7 +312,12 @@ class SqlDriver:
             raise
         finally:
             if conn:
-                await self.release_connection(conn)
+                if ok:
+                    await self.release_connection(conn)
+                else:
+                    # 查询失败的连接可能已死（库重启、连接被踢、网络断），
+                    # 归还到池里会让后续每个请求都撞上同一个死连接。
+                    await self.discard_connection(conn)
     
     def _execute_query_sync(self, conn, query, params):
         """同步执行SQL查询"""
@@ -289,6 +340,7 @@ class SqlDriver:
             raise ImportError("ShenTong database driver not found. Cannot execute update.")
         
         conn = None
+        ok = False
         try:
             conn = await self.get_connection()
             
@@ -296,6 +348,7 @@ class SqlDriver:
             result = await asyncio.to_thread(
                 self._execute_update_sync, conn, query, params
             )
+            ok = True
             return result
             
         except Exception as e:
@@ -304,7 +357,10 @@ class SqlDriver:
             raise Exception(error_msg) from e
         finally:
             if conn:
-                await self.release_connection(conn)
+                if ok:
+                    await self.release_connection(conn)
+                else:
+                    await self.discard_connection(conn)
     
     def _execute_update_sync(self, conn, query, params):
         """同步执行SQL更新操作"""

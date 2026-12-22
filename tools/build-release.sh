@@ -31,6 +31,11 @@ need X64_WHEELS "${X64_WHEELS:-}"
 need WIN_BUNDLE "${WIN_BUNDLE:-}"
 need wheel "$WHEEL"
 
+# WIN_BUNDLE 如果在 STAGE 里，下面的 rm -rf 会把它删掉（踩过这个坑）。
+case "$WIN_BUNDLE" in
+    "$STAGE"|"$STAGE"/*) echo "WIN_BUNDLE 不能放在 .release-stage 里：$WIN_BUNDLE" >&2; exit 1 ;;
+esac
+
 rm -rf "$STAGE"
 mkdir -p "$OUT" "$STAGE/src"
 
@@ -93,7 +98,9 @@ rm -rf "$WIN_STAGE/env/STPython-doc" \
 find "$WIN_STAGE" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 # 运行环境里可能装着旧版 wheel，强制换成本次发布的版本。
 "$WIN_STAGE/env/python.exe" -m pip install --no-index --no-deps --force-reinstall "$(u "$WHEEL")" >/dev/null
-"$WIN_STAGE/env/python.exe" -c "import st_mcp, mcp; print(\"windows env wheel ok\")"
+"$WIN_STAGE/env/python.exe" -c "import st_mcp, mcp, importlib.metadata as m; v=m.version('st-mcp'); assert v=='$VER', 'env has '+v; print('windows env wheel ok', v)"
+# source/dist 都清掉再放本次内容，避免旧 wheel 或旧源码残留。
+rm -rf "$WIN_STAGE/source" "$WIN_STAGE/dist"
 cp -a "$STAGE/src" "$WIN_STAGE/source"
 mkdir -p "$WIN_STAGE/dist"
 cp -p "$WHEEL" "$WIN_STAGE/dist/"
